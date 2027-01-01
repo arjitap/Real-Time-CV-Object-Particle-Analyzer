@@ -2,6 +2,18 @@ import cv2
 import numpy as np
 import pandas as pd
 
+_yolo_model = None
+
+
+def _load_yolo_model(model_name: str = "yolov8n-seg.pt"):
+    """Load and cache the pre-trained YOLOv8-seg model."""
+    global _yolo_model
+    if _yolo_model is None:
+        from ultralytics import YOLO
+
+        _yolo_model = YOLO(model_name)
+    return _yolo_model
+
 
 def segment_watershed(
     image_bgr: np.ndarray,
@@ -60,24 +72,65 @@ def segment_watershed(
     return contours
 
 
+def segment_yolo(
+    image_bgr: np.ndarray,
+    conf_threshold: float = 0.25,
+    min_area_px: int = 150,
+    model_name: str = "yolov8n-seg.pt",
+) -> tuple[list[np.ndarray], list[str]]:
+    """Detect and segment everyday objects using pre-trained YOLOv8-seg."""
+    if image_bgr is None or image_bgr.size == 0:
+        raise ValueError("Input image is empty.")
+
+    model = _load_yolo_model(model_name)
+    result = model.predict(source=image_bgr, conf=conf_threshold, verbose=False)[0]
+
+    if result.masks is None or result.boxes is None:
+        return [], []
+
+    class_ids = result.boxes.cls.cpu().numpy().astype(int)
+    scores = result.boxes.conf.cpu().numpy()
+    class_names = result.names
+
+    contours: list[np.ndarray] = []
+    labels: list[str] = []
+
+    for polygon, class_id, score in zip(result.masks.xy, class_ids, scores):
+        if len(polygon) < 3:
+            continue
+
+        contour = np.round(polygon).astype(np.int32).reshape((-1, 1, 2))
+        if cv2.contourArea(contour) < min_area_px:
+            continue
+
+        contours.append(contour)
+        labels.append(f"{class_names[int(class_id)]} ({score:.2f})")
+
+    return contours, labels
+
+
 def draw_annotations(
     image_bgr: np.ndarray,
     contours: list[np.ndarray],
     metrics_df: pd.DataFrame | None = None,
+    labels: list[str] | None = None,
 ) -> np.ndarray:
-    """Draw detected outlines and matching object ID labels onto an image copy."""
+    """Draw detected outlines, object IDs, and optional class labels."""
     annotated = image_bgr.copy()
     cv2.drawContours(annotated, contours, -1, (0, 220, 0), 2)
 
     if metrics_df is not None and not metrics_df.empty:
-        for _, row in metrics_df.iterrows():
-            label = f"#{int(row['object_id'])}"
+        for idx, (_, row) in enumerate(metrics_df.iterrows()):
+            text = f"#{int(row['object_id'])}"
+            if labels is not None and idx < len(labels):
+                text = f"{text} {labels[idx]}"
+
             cx = int(row["center_x"])
             cy = int(row["center_y"])
             cv2.circle(annotated, (cx, cy), 3, (0, 0, 255), -1)
             cv2.putText(
                 annotated,
-                label,
+                text,
                 (cx - 10, cy - 8),
                 cv2.FONT_HERSHEY_SIMPLEX,
                 0.55,
@@ -98,7 +151,7 @@ if __name__ == "__main__":
         p for p in sample_dir.iterdir() if p.suffix.lower() in {".png", ".jpg", ".jpeg"}
     )
 
-    print("--- Default Watershed (fg_ratio=0.35) ---")
+    print("--- Watershed Test (fg_ratio=0.35) ---")
     for path in image_paths:
         img = cv2.imread(str(path))
         if img is None:
@@ -108,15 +161,29 @@ if __name__ == "__main__":
         avg_d = df["equiv_diameter_px"].mean() if not df.empty else 0.0
         print(f"{path.name}: {len(df)} objects | avg diameter = {avg_d:.1f} px")
 
-    # Test higher fg_ratio on the overlapping clusters and save a visual preview
-    overlap_path = sample_dir / "02_overlapping_particles.png"
-    if overlap_path.exists():
-        img = cv2.imread(str(overlap_path))
-        contours = segment_watershed(img, fg_ratio=0.6)
-        df = measure_all_objects(contours, microns_per_pixel=1.0)
-        preview = draw_annotations(img, contours, df)
-        cv2.imwrite("watershed_preview.png", preview)
+    print("\n--- YOLOv8-seg Test (conf=0.25) ---")
+    real_photos = [
+        p for p in image_paths if not p.name.startswith(("01_", "02_", "03_", "04_"))
+    ]
+    test_targets = real_photos if real_photos else image_paths[:1]
+
+    if not real_photos:
         print(
-            f"\nOverlapping test (fg_ratio=0.6): {len(df)} objects "
-            "-> saved watershed_preview.png"
+            "Note: No everyday object photo in sample_images/ yet. "
+            "Testing YOLO on 01_clean_particles.png just to confirm the model loads."
         )
+
+    saved_preview = False
+    for path in test_targets:
+        img = cv2.imread(str(path))
+        if img is None:
+            continue
+        contours, labels = segment_yolo(img, conf_threshold=0.25)
+        df = measure_all_objects(contours, microns_per_pixel=1.0)
+        print(f"{path.name}: {len(df)} objects | labels = {labels}")
+
+        if contours and not saved_preview:
+            preview = draw_annotations(img, contours, df, labels=labels)
+            cv2.imwrite("yolo_preview.png", preview)
+            saved_preview = True
+            print("Saved yolo_preview.png")
